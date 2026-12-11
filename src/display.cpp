@@ -399,8 +399,12 @@ void uiDrawStatic() {
   drawCard(HC_X, B_Y, HC_W, B_H);
 
   // CO2 标题 + 单位 + 进度条底槽
-  //   标题改用纯 ASCII 字体：efontCN 中文字库渲染数字「2」会缺笔画、显示不全
-  drawText(lcd, "CO2", C_IN_X, TITLE_Y, T_DIM, T_CARD, &fonts::FreeMono12pt7b);
+  //   标题底部必须停在 CO2 大数字 sprite 起点(NUM_SPR_Y=109)之前：
+  //   sprite 每次 uiUpdate 都 fillSprite(T_CARD)+pushSprite 覆盖 x=18..170，
+  //   标题字形下沿若探进该区域，最底下一行像素会被黑底擦掉（"2" 缺底横的根因）。
+  //   改用 bottom_left 把字形底边钉在 NUM_SPR_Y-2，与字体度量彻底脱钩。
+  drawText(lcd, "CO2", C_IN_X, NUM_SPR_Y - 2, T_DIM, T_CARD,
+           &fonts::FreeMono12pt7b, lgfx::textdatum::bottom_left);
   drawText(lcd, "ppm", UNIT_X, NUM_B, T_MUTED, T_CARD, &fonts::efontCN_16,
            lgfx::textdatum::bottom_left);
   drawBarTrack();
