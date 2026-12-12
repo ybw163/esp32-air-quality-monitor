@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "lgfx_config.h"
+#include "calib.h"    // 校准状态枚举（CO2 卡 mode 4 用）
 #include "log.h"
 #include "status.h"
 
@@ -63,6 +64,16 @@ constexpr int BAR_Y = C_Y + 78;           // 166
 constexpr int BAR_W = C_IN_W;             // 200
 constexpr int BAR_H = 10;
 constexpr int TICK_Y = BAR_Y + BAR_H + 4; // 180（刻度字高约 9px -> 189 < 190 卡底）
+
+// 校准状态行：占用原刻度行位置。efontCN_12 高 12px，起点 177 -> 177..189，正好在卡内
+constexpr int CAL_TXT_Y = TICK_Y - 3;     // 177
+// 校准结果页两行小字：164..176 / 177..189
+constexpr int CAL_RES_Y1 = 164;
+constexpr int CAL_RES_Y2 = CAL_TXT_Y;
+
+// 条带区域（进度条 + 刻度行/状态行）整体清屏用：165..189，不碰 190 的卡片描边
+constexpr int BAND_Y = BAR_Y - 1;
+constexpr int BAND_H = 25;
 
 // ---- 底部双卡 ----
 constexpr int B_Y   = CARD_T_Y;           // 200
@@ -166,7 +177,22 @@ static void drawBar(uint16_t ppm, uint16_t col) {
   }
 }
 
-// 右上胶囊徽章：文字 + 同色系浅底 + 同色边框
+// 校准进度条：沿用 CO2 条的几何位置，但不再分段、不画刻度
+//   （刻度行这段位置被状态文字占用了）
+static void drawCalBar(int pct, uint16_t col) {
+  if (pct < 0)   pct = 0;
+  if (pct > 100) pct = 100;
+
+  lcd.fillRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, BAR_H / 2,
+                    blendColor(C_TEXT, T_CARD, 10));
+
+  int w = (BAR_W - 4) * pct / 100;
+  if (w < 2) w = 2;
+  const int bh = BAR_H - 4;
+  lcd.fillRoundRect(BAR_X + 2, BAR_Y + 2, w, bh, bh / 2, col);
+}
+
+
 static void drawBadge(const char* text, uint16_t col) {
   lcd.setFont(&fonts::efontCN_16);
   const int tw = lcd.textWidth(text);
@@ -183,6 +209,23 @@ static void drawBadge(const char* text, uint16_t col) {
   lcd.setTextDatum(lgfx::textdatum::middle_center);
   lcd.drawString(text, x + w / 2, y + h / 2);
   lcd.setTextDatum(lgfx::textdatum::top_left);
+}
+
+// 徽章缓存版：文字/颜色没变就不重绘。
+//   徽章是右对齐、宽度随文字变的，换文字时必须先把整条清掉，
+//   否则「无数据」换成「清新」会留下一截旧胶囊边框。
+static char     s_badgeKey[20] = "";
+static uint16_t s_badgeCol     = 0;
+
+static void drawBadgeCached(const char* text, uint16_t col, bool force) {
+  if (!force && strcmp(text, s_badgeKey) == 0 && col == s_badgeCol) return;
+
+  lcd.fillRect(C_IN_R - 120, BADGE_Y, 120, BADGE_H, T_CARD);
+  drawBadge(text, col);
+
+  strncpy(s_badgeKey, text, sizeof(s_badgeKey) - 1);
+  s_badgeKey[sizeof(s_badgeKey) - 1] = '\0';
+  s_badgeCol = col;
 }
 
 // CO2 大数字：Sprite 整块推送，右对齐固定边界
@@ -432,11 +475,14 @@ void uiUpdate(const UiData& d, bool force) {
   static bool lastClockOk  = false;
   static int  lastHour     = -1;
 
-  static char lastCo2[8]   = "";
-  static int  lastCo2Level = -1;
-  static int  lastMode     = -1;   // 0 正常 / 1 预热 / 2 故障 / 3 无有效读数
-  static bool lastUnitDim  = true;
-
+  // CO2 卡：数字 / 单位 / 版式 / 各版式的缓存 key
+  static char     lastNum[8]   = "";
+  static uint16_t lastNumCol   = 0;
+  static bool     lastUnitDim  = true;
+  static int      lastLayout   = -1;  // 0 浓度条 / 1 校准进度 / 2 校准结果
+  static char     lastBarKey[12] = "";
+  static char     lastCalKey[48] = "";
+  static char     lastResKey[96] = "";
   static char lastTemp[10] = "";
   static char lastHum[10]  = "";
   static int  lastTLv      = -1;
@@ -460,45 +506,147 @@ void uiUpdate(const UiData& d, bool force) {
   }
 
   // ---------------- CO2 ----------------
-  const int mode = !d.sensorOk      ? 2
+  // mode：0 正常 / 1 预热 / 2 故障 / 3 无数据 / 4 校准
+  //   校准优先于其它状态：校准期间数字用中性色、不套档位，也不显示「闷热」等档位文字
+  const bool calBusy = (d.calState != CAL_ST_IDLE);
+  const int mode = calBusy ? 4
+                 : !d.sensorOk      ? 2
                  : d.warming        ? 1
-                 : d.co2Valid && d.co2 > 0 ? 0
+                 : (d.co2Valid && d.co2 > 0) ? 0
                                     : 3;
 
+  // ---- 大数字 ----
+  const bool numOk = (mode == 0) ||
+                     (mode == 4 && d.sensorOk && d.co2Valid && d.co2 > 0);
   char cbuf[8];
-  if (mode == 0) snprintf(cbuf, sizeof(cbuf), "%u", (unsigned)d.co2);
-  else           snprintf(cbuf, sizeof(cbuf), "--");
+  if (numOk) snprintf(cbuf, sizeof(cbuf), "%u", (unsigned)d.co2);
+  else       snprintf(cbuf, sizeof(cbuf), "--");
 
-  if (!inited || mode != lastMode || (int)d.level != lastCo2Level ||
-      strcmp(cbuf, lastCo2) != 0) {
+  const uint16_t numCol = (mode == 0) ? co2Style(d.level).color
+                                      : (numOk ? T_TEXT : T_MUTED);
+
+  if (!inited || strcmp(cbuf, lastNum) != 0 || numCol != lastNumCol) {
+    drawBigNumber(cbuf, numCol);
+    strncpy(lastNum, cbuf, sizeof(lastNum) - 1);
+    lastNum[sizeof(lastNum) - 1] = '\0';
+    lastNumCol = numCol;
+  }
+
+  // 单位 ppm 的颜色跟随状态（异常态压暗）
+  const bool unitDim = !numOk;
+  if (!inited || unitDim != lastUnitDim) {
+    drawText(lcd, "ppm", UNIT_X, NUM_B, unitDim ? T_MUTED : T_DIM, T_CARD,
+             &fonts::efontCN_16, lgfx::textdatum::bottom_left);
+    lastUnitDim = unitDim;
+  }
+
+  // ---- 徽章：校准 > 长按进度 > 常规档位 ----
+  char btext[16];
+  uint16_t bcol;
+  if (calBusy) {
+    if (d.calState == CAL_ST_DONE) {
+      snprintf(btext, sizeof(btext), "已校准");
+      bcol = C_FRESH;
+    } else if (d.calState == CAL_ST_FAIL) {
+      snprintf(btext, sizeof(btext), "校准失败");
+      bcol = C_BAD;
+    } else {
+      snprintf(btext, sizeof(btext), "校准中");
+      bcol = C_INDIGO;
+    }
+  } else if (d.btnHoldPct > 0) {
+    // 长按过程中把进度放在徽章上，不挤占其它排版
+    snprintf(btext, sizeof(btext), "长按 %u%%", (unsigned)d.btnHoldPct);
+    bcol = C_COOL;
+  } else {
+    const StatusStyle st = (mode == 0)
+                               ? co2Style(d.level)
+                               : StatusStyle{T_MUTED, mode == 2 ? "故障"
+                                                          : mode == 1 ? "预热"
+                                                                      : "无数据"};
+    snprintf(btext, sizeof(btext), "%s", st.text);
+    bcol = st.color;
+  }
+  drawBadgeCached(btext, bcol, !inited);
+
+  // ---- 进度条 / 刻度行（两种校准版式会顶替掉浓度条和刻度）----
+  //   版式 0：浓度分段条 + 刻度 400/1000/2000
+  //   版式 1：校准进度条 + 一行状态文字（等待稳定 / 已稳定）
+  //   版式 2：整块换成两行结果文字（进度条、刻度都清掉）
+  const int layout = calBusy ? ((d.calState >= CAL_ST_DONE) ? 2 : 1) : 0;
+  const bool layoutChanged = (!inited || layout != lastLayout);
+  if (layoutChanged) {
+    // 换版式先清条带区域，避免刻度字/旧进度条残留（165..189，不碰卡片描边）
+    lcd.fillRect(BAR_X - 2, BAND_Y, BAR_W + 4, BAND_H, T_CARD);
+    lastLayout = layout;
+  }
+
+  if (layout == 0) {
+    // ---- 正常：浓度分段条 ----
     const bool hasData = (mode == 0);
-    const StatusStyle st = hasData ? co2Style(d.level)
-                                   : StatusStyle{T_MUTED, mode == 2 ? "故障"
-                                                             : mode == 1 ? "预热"
-                                                                         : "无数据"};
-
-    // 大数字（异常态显示 --）
-    drawBigNumber(cbuf, hasData ? st.color : T_MUTED);
-
-    // 单位 ppm 的颜色跟随状态（异常时压暗）
-    const bool unitDim = !hasData;
-    if (!inited || unitDim != lastUnitDim) {
-      drawText(lcd, "ppm", UNIT_X, NUM_B, unitDim ? T_MUTED : T_DIM, T_CARD,
-               &fonts::efontCN_16, lgfx::textdatum::bottom_left);
-      lastUnitDim = unitDim;
+    char bk[12];
+    snprintf(bk, sizeof(bk), "%d|%u", hasData ? (int)d.co2 : -1,
+             hasData ? (unsigned)d.level : 0u);
+    if (layoutChanged || strcmp(bk, lastBarKey) != 0) {
+      if (hasData) drawBar(d.co2, co2Style(d.level).color);
+      else         drawBarTrack();
+      strncpy(lastBarKey, bk, sizeof(lastBarKey) - 1);
+      lastBarKey[sizeof(lastBarKey) - 1] = '\0';
+    }
+  } else if (layout == 1) {
+    // ---- 校准中：进度条按「已收样本 / 需要样本」推进，稳定后满格 ----
+    const uint8_t need = d.calNeed ? d.calNeed : 1;
+    int pct;
+    if (d.calStable || d.calState == CAL_ST_APPLY) {
+      pct = 100;
+    } else {
+      pct = (int)d.calSamples * 100 / need;
+      if (pct > 100) pct = 100;
     }
 
-    // 徽章
-    drawBadge(st.text, st.color);
+    char line[40];
+    if (d.calStable || d.calState == CAL_ST_APPLY) {
+      snprintf(line, sizeof(line), "已稳定，正在校准");
+    } else {
+      snprintf(line, sizeof(line), "等待稳定 %u/%u · 剩余 %02u:%02u",
+               (unsigned)d.calSamples, (unsigned)need,
+               (unsigned)(d.calRemainS / 60), (unsigned)(d.calRemainS % 60));
+    }
 
-    // 分段进度条：有数据才填，异常态只留底槽
-    if (hasData) drawBar(d.co2, st.color);
-    else         drawBarTrack();
+    char key[48];
+    snprintf(key, sizeof(key), "%d|%s", pct, line);
+    if (layoutChanged || strcmp(key, lastCalKey) != 0) {
+      drawCalBar(pct, C_INDIGO);
+      // 先清这一行再画：样本数位数变化时不会留下半个旧字符
+      lcd.fillRect(BAR_X, CAL_TXT_Y - 1, BAR_W, 13, T_CARD);
+      drawText(lcd, line, SCR_W / 2, CAL_TXT_Y, T_DIM, T_CARD,
+               &fonts::efontCN_12, lgfx::textdatum::top_center);
+      strncpy(lastCalKey, key, sizeof(lastCalKey) - 1);
+      lastCalKey[sizeof(lastCalKey) - 1] = '\0';
+    }
+  } else {
+    // ---- 校准结果：两行小字，5 秒后自动回正常显示 ----
+    // l1 要放得下最长的失败原因（中文 3 字节/字，「不稳定，请换通风处重试」= 33 字节）
+    char l1[48], l2[40];
+    if (d.calState == CAL_ST_DONE) {
+      snprintf(l1, sizeof(l1), "参考 %uppm", (unsigned)d.calRefPpm);
+      snprintf(l2, sizeof(l2), "校准前 %uppm", (unsigned)d.calPrevPpm);
+    } else {
+      snprintf(l1, sizeof(l1), "%s", d.calFailText ? d.calFailText : "校准失败");
+      snprintf(l2, sizeof(l2), "长按 BOOT 可重试");
+    }
 
-    strncpy(lastCo2, cbuf, sizeof(lastCo2) - 1);
-    lastCo2[sizeof(lastCo2) - 1] = '\0';
-    lastCo2Level = d.level;
-    lastMode     = mode;
+    char key[96];
+    snprintf(key, sizeof(key), "%s|%s", l1, l2);
+    if (layoutChanged || strcmp(key, lastResKey) != 0) {
+      drawText(lcd, l1, SCR_W / 2, CAL_RES_Y1,
+               d.calState == CAL_ST_DONE ? C_FRESH : C_BAD, T_CARD,
+               &fonts::efontCN_12, lgfx::textdatum::top_center);
+      drawText(lcd, l2, SCR_W / 2, CAL_RES_Y2, T_DIM, T_CARD,
+               &fonts::efontCN_12, lgfx::textdatum::top_center);
+      strncpy(lastResKey, key, sizeof(lastResKey) - 1);
+      lastResKey[sizeof(lastResKey) - 1] = '\0';
+    }
   }
 
   // ---------------- 温度 ----------------

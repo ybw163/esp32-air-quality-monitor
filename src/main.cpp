@@ -6,12 +6,17 @@
 //     1 = 屏幕自检      2 = 只读 SCD30      3 = WiFi + NTP      4 = 完整界面
 //
 // loop() 里没有任何 delay()，所有任务按各自的时间片跑：
-//   传感器轮询 250ms / 界面检查 200ms / WiFi 状态 0ms(自带节拍) / 背光 60s
+//   按键 0ms(每帧) / 传感器轮询 250ms / 界面检查 200ms / WiFi 0ms(自带节拍) / 背光 60s
+//
+// BOOT 键（GPIO9）统一由 button.cpp 的按键状态机处理：
+//   长按 3 秒 = 进入户外强制校准；短按 = 夜间临时亮屏 / 校准中取消校准。
 // =============================================================================
 #include <Arduino.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "button.h"
+#include "calib.h"
 #include "config.h"
 #include "display.h"
 #include "log.h"
@@ -37,6 +42,8 @@ static uint32_t s_pageMs   = 0;  // 阶段1 换页
 static uint8_t  s_page      = 0;
 static uint8_t  s_readCount = 0;  // 已收到的有效读数次数（用于预热判断）
 static bool     s_nightMode = false;  // 当前是否夜间主题
+static bool     s_newSample = false;  // 这一拍有没有收到新读数（给校准状态机）
+static bool     s_calBright = false;  // 校准期间是否处于「强制亮屏」状态
 
 // CO2 趋势：环形缓冲 16 点，30 秒一点 => 约 8 分钟窗口
 static constexpr uint8_t HIST_N = 16;
@@ -69,7 +76,15 @@ static int8_t calcTrend() {
   return 0;                   // 平稳
 }
 
-// 把传感器/网络状态汇总成界面数据
+// BOOT 键长按进度（0~100）：界面在徽章上显示「长按 xx%」
+static uint8_t btnHoldPercent() {
+  uint32_t ms = buttonHoldMs();
+  if (ms == 0) return 0;
+  if (ms > BTN_LONG_MS) ms = BTN_LONG_MS;
+  return (uint8_t)(ms * 100 / BTN_LONG_MS);
+}
+
+// 把传感器/网络/校准状态汇总成界面数据
 static void buildUi() {
   const SensorReading& r = sensorLast();
 
@@ -96,6 +111,19 @@ static void buildUi() {
                              s_ui.timeStr, sizeof(s_ui.timeStr),
                              &hour, &minute);
   s_ui.hour = (uint8_t)hour;
+
+  // ---- 户外强制校准 ----
+  const CalUi& c = calibUi();
+  s_ui.calState    = c.state;
+  s_ui.calElapsedS = c.elapsedS;
+  s_ui.calRemainS  = c.remainS;
+  s_ui.calSamples  = c.samples;
+  s_ui.calNeed     = c.need;
+  s_ui.calStable   = c.stable;
+  s_ui.calPrevPpm  = c.prevPpm;
+  s_ui.calRefPpm   = c.refPpm;
+  s_ui.calFailText = c.failText;
+  s_ui.btnHoldPct  = btnHoldPercent();
 }
 
 // 每次测量输出一行串口日志
@@ -121,34 +149,87 @@ static void logLine() {
 
 // ---------------------------------------------------------------------------
 // 夜间熄屏后按 BOOT 键临时亮屏
-//   00:00-08:00 背光为 0（全黑），这时按一下板载 BOOT 键会亮 10 秒，方便看时间
+//   00:00-08:00 背光为 0（全黑），这时短按一下板载 BOOT 键会亮 10 秒，方便看时间。
+//   注意：现在改成「短按松开时」触发，长按（进校准）不会顺带亮屏。
 // ---------------------------------------------------------------------------
 static uint32_t s_peekUntil = 0;
 
-static void nightPeekLoop() {
+static void nightPeekTrigger() {
 #if NIGHT_PEEK_ENABLE && (APP_STAGE == 4)
-  static bool lastBtn = false;
-  const bool btn = (digitalRead(PIN_BTN_BOOT) == LOW);  // 板载 BOOT 按下为低电平
+  int h = 12, mi = 0;
+  char ds[12], ts[8];
+  clockGet(ds, sizeof(ds), ts, sizeof(ts), &h, &mi);
+  // 只在本来就熄屏的时段响应；白天误按不会有反应
+  if (backlightTargetForTime(h, mi) != 0) return;
 
-  if (btn && !lastBtn) {  // 下降沿 = 刚按下
-    int h = 12, mi = 0;
-    char ds[12], ts[8];
-    clockGet(ds, sizeof(ds), ts, sizeof(ts), &h, &mi);
-    // 只在本来就熄屏的时段响应；白天误按不会有反应
-    if (backlightTargetForTime(h, mi) == 0) {
-      s_peekUntil = millis() + NIGHT_PEEK_MS;
-      backlightSet(BRIGHT_EVENING);
-      LOG.println("[UI] 夜间按键亮屏");
+  s_peekUntil = millis() + NIGHT_PEEK_MS;
+  backlightSet(BRIGHT_EVENING);
+  LOG.println("[UI] 夜间按键亮屏");
+#endif
+}
+
+static void nightPeekTimer() {
+#if NIGHT_PEEK_ENABLE && (APP_STAGE == 4)
+  if (!s_peekUntil) return;
+  if ((int32_t)(millis() - s_peekUntil) < 0) return;
+
+  s_peekUntil = 0;
+  if (calibWantsBacklight()) return;  // 校准还没结束，背光归校准管
+
+  int h = 12, mi = 0;
+  char ds[12], ts[8];
+  clockGet(ds, sizeof(ds), ts, sizeof(ts), &h, &mi);
+  backlightApplyByTime(h, mi);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 按键事件分发（短按 / 长按）
+//   长按 3 秒 -> 进入户外强制校准（校准中再长按忽略）
+//   短按      -> 校准中 = 取消；否则 = 夜间熄屏时临时亮屏
+// GPIO9 是 C3 的启动引脚：只认「运行中的长按」，开机按住不触发（见 button.cpp）
+// ---------------------------------------------------------------------------
+static void handleButton() {
+  const BtnEvent ev = buttonTakeEvent();
+  if (ev == BTN_NONE) return;
+
+#if APP_STAGE == 4
+  if (ev == BTN_LONG) {
+    if (calibIsActive()) return;
+    LOG.println("[BTN] 长按 -> 户外强制校准");
+    calibStart();
+  } else if (ev == BTN_SHORT) {
+    if (calibIsActive()) {
+      calibCancel("用户短按取消");
+    } else {
+      nightPeekTrigger();
     }
   }
-  lastBtn = btn;
+#else
+  (void)ev;  // 阶段 1~3 没有界面/按键功能，保持原行为
+#endif
+}
 
-  if (s_peekUntil && (int32_t)(millis() - s_peekUntil) >= 0) {  // 亮屏结束，回到时段亮度
-    s_peekUntil = 0;
+// ---------------------------------------------------------------------------
+// 校准期间强制开背光：不受 BRIGHT_MIN=0（熄屏）和每 10 秒的定时调光影响，
+// 结束后立刻恢复按时段调光。
+// ---------------------------------------------------------------------------
+static void calibBacklightSync() {
+#if APP_STAGE == 4
+  const bool want = calibWantsBacklight();
+  if (want == s_calBright) return;
+  s_calBright = want;
+
+  if (want) {
+    s_peekUntil = 0;           // 校准优先：临时亮屏计时作废
+    backlightSet(BRIGHT_DAY);  // 直接给白天亮度，保证户外看得清
+    LOG.println("[UI] 校准期间强制开背光");
+  } else {
     int h = 12, mi = 0;
     char ds[12], ts[8];
     clockGet(ds, sizeof(ds), ts, sizeof(ts), &h, &mi);
     backlightApplyByTime(h, mi);
+    LOG.println("[UI] 校准结束，恢复按时段调光");
   }
 #endif
 }
@@ -170,9 +251,8 @@ void setup() {
     LOG.println("[LCD] 请检查 VCC/GND/SCL=2/SDA=3/CS=7/AD=6/RST=11/BL=10 与 3.3V 供电");
   }
 
-#if NIGHT_PEEK_ENABLE && (APP_STAGE == 4)
-  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);  // 夜间亮屏按键
-#endif
+  // BOOT 键：夜间亮屏 + 长按强制校准，统一交给按键状态机
+  buttonInit();
 
 #if APP_STAGE == 1
   // ---------------- 阶段1：只验证屏幕 ----------------
@@ -188,12 +268,12 @@ void setup() {
 
 #if APP_STAGE >= 2
   // ---------------- SCD30 ----------------
+  // 先画界面再初始化传感器：初始化有约 1.6s 阻塞（软复位等 1.5s），
+  // 放在 uiDrawStatic() 之后，屏幕空白时间最短。
   LOG.printf("[SCD30] 初始化 SDA=GPIO%d SCL=GPIO%d  %lu Hz\n",
                 PIN_I2C_SDA, PIN_I2C_SCL, (unsigned long)I2C_FREQ_HZ);
   if (sensorInit()) {
-    LOG.printf("[SCD30] 在线  固件=0x%04X  间隔=%ds  ASC=%d  温度偏移=%.1fC\n",
-                  sensorFirmware(), SCD30_INTERVAL_S, (int)SCD30_ASC_ENABLE,
-                  SCD30_TEMP_OFFSET);
+    // 开机状态（ASC / FRC 回读 / 固件）已在 sensorInit 里打印
   } else {
     LOG.println("[SCD30] 未找到设备！检查 SDA->GPIO4、SCL->GPIO5、VDD->5V、GND 共地");
     LOG.println("[SCD30] 若屏幕显示「传感器未找到」，先量一下 5V 有没有电");
@@ -204,6 +284,11 @@ void setup() {
 #if APP_STAGE >= 3
   // ---------------- WiFi / NTP ----------------
   wifiTimeBegin();
+#endif
+
+#if APP_STAGE == 4
+  // 校准历史放最后读：WiFi 初始化时已设好时区，NVS 里的时间戳才能格式化成当地时间
+  calibBegin();
 #endif
 }
 
@@ -225,6 +310,10 @@ void loop() {
   wifiTimeLoop();  // 内部自带 10s 重连节拍，非阻塞
 #endif
 
+  // ---------------- 按键（每帧） ----------------
+  buttonUpdate();
+  handleButton();
+
 #if APP_STAGE >= 2
   // ---------------- 传感器轮询 ----------------
   if (millis() - s_pollMs >= SCD30_POLL_MS) {
@@ -238,11 +327,31 @@ void loop() {
       s_tempLv = tempLevelStep(s_tempLv, rd.temp);
       s_humLv  = humLevelStep(s_humLv, rd.hum);
       pushCo2(rd.co2);
+      s_newSample = true;
       logLine();
     }
   }
+#endif
 
+  // ---------------- 户外强制校准状态机（每帧推进，不看轮询节拍）----------------
+  //   必须放在「掉线重试」之前：先让校准状态机看到 s_online=false 并转 CAL_FAIL，
+  //   否则重连成功后状态又被抹平，本次校准会悄悄继续（掉线被掩盖）。
+#if APP_STAGE == 4
+  calibUpdate(s_newSample);
+
+  // 校准成功：新基线生效，趋势缓冲清空、档位重新起算，避免新旧基线混算
+  if (calibTakeApplied()) {
+    s_histHead  = 0;
+    s_histCount = 0;
+    s_co2Lv     = 0;
+    LOG.println("[CAL] 已清空 CO2 趋势缓冲，档位重新起算");
+  }
+#endif
+  s_newSample = false;
+
+#if APP_STAGE >= 2
   // 掉线自动重试（连续失败会翻倍退避，最长 60 秒一次，避免长时间无传感器时拖慢界面）
+  // 掉线来源有两个：初始化失败，或运行中断线超时（sensor.cpp 的 SCD30_STALE_TIMEOUT_MS）
   if (!sensorIsOnline() && (millis() - s_reinitMs >= s_reinitGap)) {
     s_reinitMs = millis();
     LOG.println("[SCD30] 未检测到设备，尝试重新初始化...");
@@ -254,6 +363,10 @@ void loop() {
       LOG.printf("[SCD30] 仍无响应，下次重试间隔 %lus\n", (unsigned long)(s_reinitGap / 1000));
     }
   }
+#endif
+
+#if APP_STAGE == 4
+  calibBacklightSync();
 #endif
 
   // ---------------- 界面刷新 ----------------
@@ -269,8 +382,8 @@ void loop() {
 #endif
   }
 
-  // ---------------- 夜间按 BOOT 键临时亮屏 ----------------
-  nightPeekLoop();
+  // ---------------- 夜间临时亮屏到点收回 ----------------
+  nightPeekTimer();
 
   // ---------------- 主题 / 背光按时段自动调节（每 10 秒检查一次）----------------
   if (millis() - s_brightMs >= 10000) {
@@ -281,8 +394,8 @@ void loop() {
     const bool timeOk = clockGet(ds, sizeof(ds), ts, sizeof(ts), &hour, &minute);
     if (!timeOk) { hour = 12; minute = 0; }  // 还没校时：先按白天处理，别让屏幕黑掉
 
-    // 手动亮屏期间不要被定时任务压回 0
-    if (!s_peekUntil) backlightApplyByTime(hour, minute);
+    // 手动亮屏 / 校准期间都不要被定时任务压回 0
+    if (!s_peekUntil && !s_calBright) backlightApplyByTime(hour, minute);
 
     const bool night = timeOk && nightThemeActive(hour, minute);
     if (night != s_nightMode) {

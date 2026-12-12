@@ -33,6 +33,19 @@ struct UiData {
 
   char     dateStr[12];   // "2026-12-08"
   char     timeStr[8];    // "22:58"（不含秒）
+
+  // ---- 户外强制校准（calib.cpp 提供，CO2 卡 mode 4 用）----
+  uint8_t  calState;      // 0 空闲 / 1 等待稳定 / 2 正在写入 / 3 成功 / 4 失败
+  uint16_t calElapsedS;   // 等待已用秒数
+  uint16_t calRemainS;    // 距离超时剩余秒数
+  uint8_t  calSamples;    // 已收样本数
+  uint8_t  calNeed;       // 判稳需要的最少样本数
+  bool     calStable;     // 最近窗口是否稳定
+  uint16_t calPrevPpm;    // 校准前最后一个读数
+  uint16_t calRefPpm;     // 校准参考值
+  const char* calFailText;// 失败原因（calState=4 时有效，可能为 nullptr）
+
+  uint8_t  btnHoldPct;    // BOOT 键长按进度 0~100（0 = 没按住），用于徽章提示
 };
 
 // ---------------- 基础 ----------------
